@@ -42,6 +42,23 @@ class SchemaTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'checksum'):
                 load_reviewed_csv(path, SYNTHETIC_SCHEMA, mismatch)
 
+    def test_parse_uses_exact_reviewed_bytes_even_if_path_changes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'fictional.csv'
+            original = make_synthetic(n=40).assign(benefits='yes')
+            original.to_csv(path, index=False)
+            approval = self.manifest(path)
+            real_read_csv = pd.read_csv
+
+            def change_path_then_parse(source, *args, **kwargs):
+                original.assign(benefits='no').to_csv(path, index=False)
+                return real_read_csv(source, *args, **kwargs)
+
+            with patch('pandas.read_csv', side_effect=change_path_then_parse):
+                received = load_reviewed_csv(path, SYNTHETIC_SCHEMA, approval)
+            self.assertTrue(received['benefits'].eq('yes').all())
+            self.assertTrue(real_read_csv(path)['benefits'].eq('no').all())
+
     def test_missing_unsure_negative_not_applicable_and_other_are_distinct(self):
         self.assertEqual([response(x) for x in [None, 'Not sure', 'No', 'N/A', 'synthetic arbitrary text']],
                          [MISSING, UNSURE, 'NO', NOT_APPLICABLE, OTHER])

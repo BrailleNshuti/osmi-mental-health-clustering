@@ -39,7 +39,13 @@ private path outside the repo, or single-file official v2 acquisition in memory.
 No dataset is written to disk by the evaluator. Neither mode runs unless both
 the deliberate authorization flag and an explicit acquisition choice are passed.
 The flag is an operator acknowledgment, not a legal determination.
-Keep the aggregate output outside the Git repository:
+Keep the aggregate output in an existing private directory outside the Git
+repository and source-code folder (including extracted source archives). Choose
+a **new filename** for each run: no input, prior report, symlink or hard-link
+alias is overwritten. A complete report is flushed to a temporary file before
+no-clobber publication via a hard link. Filesystems without hard-link support
+fail closed; no non-atomic overwrite fallback is used. Use a user-controlled
+private directory, not an adversarially writable directory.
 
 ```sh
 python evaluate_official_csv.py --authorized-local-evaluation --csv /private/authorized-osmi.csv --out /private/osmi-aggregate.json
@@ -47,14 +53,16 @@ python evaluate_official_csv.py --authorized-local-evaluation --csv /private/aut
 python evaluate_official_csv.py --authorized-local-evaluation --official-v2 --out /private/osmi-aggregate.json
 ```
 
-The exact byte digest and 63 physical source columns are verified before allowing
+The exact byte digest and 63 physical source columns are verified from the same
+in-memory byte snapshot before allowing
 only necessary structured fields. Two duplicate explanation headers (positions
 38 and 40) are distinguished by surrounding questionnaire question and both
 excluded, not silently mangled. Unknown categories exclude entire features rather
 than guessing; missing, unsure, negative and not applicable stay separate.
 No treatment, free text, demographics, network/device metadata, individual
 predictions, raw labels, embeddings, small-cell counts or model artifacts are
-emitted. Code checks output schema and rejects unexpected text/labels/counts.
+emitted. Code checks output schema, plausible population counts, metric domains
+and suppression rules; these checks do not prove anonymous or valid results.
 
 Historical real-data aggregate results are not distributed in this release.
 This is not a reproduction of older full-feature

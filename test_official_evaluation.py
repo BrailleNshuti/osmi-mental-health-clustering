@@ -1,5 +1,9 @@
 """Synthetic assertions only. No official records or network access in unit tests."""
 import unittest
+import json
+import os
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 from evaluate_official_csv import ALIASES, SEEDS, FIXED_TEXT, main, parse_checked_csv, validate_aggregate_output
 
@@ -50,6 +54,180 @@ class AggregateSafetyTests(unittest.TestCase):
         report["results"]["2"]["withheld"] = True
         with self.assertRaises(ValueError):
             validate_aggregate_output(report)
+
+    def test_rejects_impossible_metric_domains_and_counts(self):
+        changes = [
+            (('eligible_employed_rows',), 101),
+            (('eligible_employed_rows',), 19),
+            (('source_rows',), True),
+            (('results', '2', 'silhouette_encoded'), 1.01),
+            (('results', '2', 'silhouette_encoded'), -1.01),
+            (('results', '2', 'davies_bouldin_encoded'), -0.01),
+            (('results', '2', 'shuffled_silhouette'), 5),
+            (('results', '2', 'prior_eligibility_augmentation_ari'), -0.5001),
+            (('results', '2', 'seed_ari', 'pairs'), 2),
+            (('results', '2', 'seed_ari', 'pairs'), 1.5),
+            (('results', '2', 'seed_ari', 'min_ari'), 0.95),
+            (('results', '2', 'seed_ari', 'mean_ari'), 1.2),
+            (('results', '2', 'seed_ari', 'min_ari'), -0.5001),
+            (('results', '2', 'silhouette_encoded'), float('nan')),
+            (('results', '2', 'subsample_ari'), {'pairs': 4, 'min': 0.1, 'mean': 0.5}),
+            (('results', '2', 'subsample_ari'), {'pairs': 0, 'min': 0.1, 'mean': 0.5}),
+        ]
+        for path, value in changes:
+            with self.subTest(path=path, value=value):
+                report = self.fixture()
+                target = report
+                for part in path[:-1]:
+                    target = target[part]
+                target[path[-1]] = value
+                with self.assertRaises(ValueError):
+                    validate_aggregate_output(report)
+
+    def test_valid_boundary_metrics_and_suppressed_models(self):
+        report = self.fixture()
+        report['results']['2'].update(silhouette_encoded=-1.0, davies_bouldin_encoded=0.0,
+                                     prior_eligibility_augmentation_ari=1.0,
+                                     subsample_ari={'pairs': 1, 'min': -0.5, 'mean': -0.5})
+        validate_aggregate_output(report)
+        report['results']['6'] = {'withheld': True}
+        validate_aggregate_output(report)
+
+    def authorized(self, csv, out):
+        return ['--authorized-local-evaluation', '--csv', str(csv), '--out', str(out)]
+
+    def test_same_input_output_is_refused_without_clobber(self):
+        with tempfile.TemporaryDirectory() as temp:
+            csv = Path(temp) / 'fictional.csv'
+            csv.write_bytes(b'fictional input sentinel')
+            with patch('evaluate_official_csv.evaluate', return_value=self.fixture()) as evaluate:
+                with self.assertRaises(SystemExit):
+                    main(self.authorized(csv, csv))
+                evaluate.assert_not_called()
+            self.assertEqual(csv.read_bytes(), b'fictional input sentinel')
+
+    def test_hardlink_alias_is_refused_without_clobber(self):
+        with tempfile.TemporaryDirectory() as temp:
+            csv = Path(temp) / 'fictional.csv'
+            alias = Path(temp) / 'report.json'
+            csv.write_bytes(b'fictional input sentinel')
+            try:
+                os.link(csv, alias)
+            except OSError as exc:
+                self.skipTest(f'Hardlinks unavailable on temporary filesystem: {type(exc).__name__}')
+            with patch('evaluate_official_csv.evaluate', return_value=self.fixture()) as evaluate:
+                with self.assertRaises(SystemExit):
+                    main(self.authorized(csv, alias))
+                evaluate.assert_not_called()
+            self.assertEqual(csv.read_bytes(), b'fictional input sentinel')
+            self.assertEqual(alias.read_bytes(), b'fictional input sentinel')
+
+    def test_source_archive_without_git_refuses_inside_code_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'source-archive'
+            archive.mkdir()
+            out = archive / 'fictional-report.json'
+            with (patch('evaluate_official_csv.__file__', str(archive / 'evaluate_official_csv.py')),
+                  patch('evaluate_official_csv.download_csv', return_value=b'fictional') as download,
+                  patch('evaluate_official_csv.evaluate', return_value=self.fixture())):
+                with self.assertRaises(SystemExit):
+                    main(['--authorized-local-evaluation', '--official-v2', '--out', str(out)])
+                download.assert_not_called()
+            self.assertFalse(out.exists())
+
+    def test_existing_unrelated_output_is_refused_before_download(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / 'existing-report.json'
+            out.write_bytes(b'existing sentinel')
+            with patch('evaluate_official_csv.download_csv', return_value=b'fictional') as download, \
+                 patch('evaluate_official_csv.evaluate', return_value=self.fixture()):
+                with self.assertRaises(SystemExit):
+                    main(['--authorized-local-evaluation', '--official-v2', '--out', str(out)])
+                download.assert_not_called()
+            self.assertEqual(out.read_bytes(), b'existing sentinel')
+
+    def test_late_created_output_is_not_clobbered(self):
+        with tempfile.TemporaryDirectory() as temp:
+            d = Path(temp)
+            csv, out = d / 'fictional.csv', d / 'report.json'
+            csv.write_bytes(b'fictional')
+            def race(_):
+                out.write_bytes(b'late sentinel')
+                return self.fixture()
+            with patch('evaluate_official_csv.evaluate', side_effect=race):
+                with self.assertRaises(SystemExit):
+                    main(self.authorized(csv, out))
+            self.assertEqual(out.read_bytes(), b'late sentinel')
+            self.assertEqual(set(d.iterdir()), {csv, out})
+
+    def test_symlink_alias_refused_without_clobber(self):
+        with tempfile.TemporaryDirectory() as temp:
+            csv = Path(temp) / 'fictional.csv'
+            alias = Path(temp) / 'report.json'
+            csv.write_bytes(b'fictional input sentinel')
+            try:
+                alias.symlink_to(csv)
+            except OSError as exc:
+                self.skipTest(f'Symlink unavailable: {type(exc).__name__}')
+            with patch('evaluate_official_csv.evaluate', return_value=self.fixture()) as evaluate:
+                with self.assertRaises(SystemExit):
+                    main(self.authorized(csv, alias))
+                evaluate.assert_not_called()
+            self.assertEqual(csv.read_bytes(), b'fictional input sentinel')
+            self.assertTrue(alias.is_symlink())
+
+    def test_failed_publication_removes_only_own_temp_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            d = Path(temp)
+            csv, out = d / 'fictional.csv', d / 'report.json'
+            csv.write_bytes(b'fictional')
+            with (patch('evaluate_official_csv.evaluate', return_value=self.fixture()),
+                  patch('evaluate_official_csv.os.link', side_effect=OSError('synthetic link failure'))):
+                with self.assertRaises(SystemExit):
+                    main(self.authorized(csv, out))
+            self.assertFalse(out.exists())
+            self.assertEqual(csv.read_bytes(), b'fictional')
+            self.assertEqual(set(d.iterdir()), {csv})
+
+    def test_missing_output_parent_refused_before_download(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / 'missing-directory' / 'report.json'
+            with patch('evaluate_official_csv.download_csv', return_value=b'fictional') as download:
+                with self.assertRaises(SystemExit):
+                    main(['--authorized-local-evaluation', '--official-v2', '--out', str(out)])
+                download.assert_not_called()
+            self.assertFalse(out.parent.exists())
+
+    def test_successful_report_is_complete_new_json(self):
+        with tempfile.TemporaryDirectory() as temp:
+            d = Path(temp)
+            csv, out = d / 'fictional.csv', d / 'report.json'
+            csv.write_bytes(b'fictional')
+            with patch('evaluate_official_csv.evaluate', return_value=self.fixture()):
+                main(self.authorized(csv, out))
+            expected = json.loads(json.dumps(self.fixture()))
+            self.assertEqual(json.loads(out.read_text(encoding='utf-8')), expected)
+            self.assertEqual(csv.read_bytes(), b'fictional')
+            self.assertEqual(set(d.iterdir()), {csv, out})
+
+    def test_actual_evaluator_generated_synthetic_aggregate_passes_guard(self):
+        import numpy as np
+        import pandas as pd
+        from threadpoolctl import threadpool_limits
+        from evaluate_official_csv import OSMI_SCHEMA_CANDIDATE, PRIOR, evaluate
+
+        schema = OSMI_SCHEMA_CANDIDATE
+        rng = np.random.default_rng(42)
+        n = 280
+        frame = pd.DataFrame({schema.employment: ['No'] * n,
+                              **{column: rng.choice(['Yes', 'No'], n) for column in schema.core},
+                              PRIOR: rng.choice(['Yes', 'No'], n)})
+        with (patch('evaluate_official_csv.parse_checked_csv', return_value=frame),
+              threadpool_limits(limits=1)):
+            report = evaluate(b'fictional input, parser intentionally replaced')
+        validate_aggregate_output(report)
+        self.assertEqual(report['eligible_employed_rows'], n)
+        self.assertTrue(any(not x['withheld'] for x in report['results'].values()))
 
     def test_rejects_noncanonical_csv_before_parsing(self):
         with self.assertRaises(ValueError):

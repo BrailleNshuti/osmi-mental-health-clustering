@@ -4,6 +4,7 @@ from pathlib import Path
 from itertools import combinations
 import csv
 import hashlib
+import io
 import json
 
 import numpy as np
@@ -68,8 +69,12 @@ def load_reviewed_csv(path, schema, approval):
             isinstance(approval.get(key), str) and approval[key].strip() for key in required_approval):
         raise PermissionError('Input-specific provenance, rights and privacy approval required.')
     schema.validate()
-    path = Path(path)
-    with path.open('r', encoding='utf-8-sig', newline='') as stream:
+    # Keep one immutable byte snapshot for approval, header inspection and parsing.
+    # Opening the pathname again would allow a path replacement after validation.
+    data = Path(path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != approval['sha256']:
+        raise ValueError('Input checksum does not match the reviewed manifest.')
+    with io.TextIOWrapper(io.BytesIO(data), encoding='utf-8-sig', newline='') as stream:
         header = next(csv.reader(stream), [])
     # Detect original duplicate (including whitespace-equivalent) names before pandas renames them.
     normalized = [value.strip() for value in header]
@@ -79,15 +84,10 @@ def load_reviewed_csv(path, schema, approval):
         raise ValueError('Noncanonical CSV headers; explicitly resolve against approved codebook.')
     if not set(schema.required).issubset(header):
         raise ValueError('Required schema fields missing; do not infer fields by column position.')
-    digest = hashlib.sha256()
-    with path.open('rb') as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-            digest.update(chunk)
-    if digest.hexdigest() != approval['sha256']:
-        raise ValueError('Input checksum does not match the reviewed manifest.')
     allowed = [column for column in schema.allowed if column in header]
-    # Do not materialize respondent metadata, free text, unknown columns or export fields.
-    return pd.read_csv(path, usecols=allowed, dtype='string', keep_default_na=False)
+    # Materialize only allowlisted columns; the original snapshot is transient memory.
+    return pd.read_csv(io.BytesIO(data), encoding='utf-8-sig', usecols=allowed,
+                       dtype='string', keep_default_na=False)
 
 
 def response(value):
