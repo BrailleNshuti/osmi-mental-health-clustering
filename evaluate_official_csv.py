@@ -5,6 +5,9 @@ import hashlib
 import io
 import itertools
 import json
+import math
+import os
+import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
@@ -140,6 +143,8 @@ def evaluate(data):
     if employment.eq(OTHER).any():
         raise ValueError("Unmapped employment categories; eligibility cannot be verified.")
     eligible = frame.loc[employment.eq("NO")].reset_index(drop=True)
+    if len(eligible) < MIN_CELL or len(frame) - len(eligible) < MIN_CELL:
+        raise ValueError("Population complement requires independent disclosure review.")
     coded = eligible[list(schema.core)].apply(lambda col: col.map(response))
     included = [c for c in schema.core if not coded[c].eq(OTHER).any()]
     coverage = dict(zip(ALIASES, [c in included for c in schema.core]))
@@ -188,49 +193,109 @@ def validate_aggregate_output(report):
         "prior_employer", "versions", "seeds", "minimum_cluster_size", "results",
         "status", "prior_eligibility_mapping_complete",
     }
-    if set(report) - allowed_top or any(
-        report.get(key) != value for key, value in FIXED_TEXT.items()
-    ) or report.get("status") not in STATUSES:
+    required_top = allowed_top - {"prior_eligibility_mapping_complete"}
+    if (type(report) is not dict or not required_top.issubset(report)
+        or set(report) - allowed_top
+        or any(report.get(key) != value for key, value in FIXED_TEXT.items())
+        or type(report.get("status")) is not str or report["status"] not in STATUSES):
         raise ValueError("Unexpected output field or text.")
-    if any(type(report[key]) is not int or report[key] < MIN_CELL
-           for key in ("source_rows", "eligible_employed_rows")):
+    if (any(type(report[key]) is not int or report[key] < MIN_CELL
+            for key in ("source_rows", "eligible_employed_rows"))
+        or report["eligible_employed_rows"] > report["source_rows"]):
         raise ValueError("Unsafe population count.")
-    if set(report["versions"]) != {"numpy", "pandas", "scikit-learn"} or any(
-        not isinstance(v, str) or not v.replace(".", "").isdigit() for v in report["versions"].values()
+    if report["source_rows"] - report["eligible_employed_rows"] < MIN_CELL:
+        raise ValueError("Population complement requires independent disclosure review.")
+    versions = report["versions"]
+    if type(versions) is not dict or set(versions) != {"numpy", "pandas", "scikit-learn"} or any(
+        not isinstance(v, str) or not v.replace(".", "").isdigit() for v in versions.values()
     ):
         raise ValueError("Unexpected version metadata.")
-    if tuple(report["seeds"]) != SEEDS or report["minimum_cluster_size"] != MIN_CELL:
+    if (type(report["seeds"]) not in (tuple, list)
+        or tuple(report["seeds"]) != SEEDS
+        or any(type(seed) is not int for seed in report["seeds"])
+        or type(report["minimum_cluster_size"]) is not int
+        or report["minimum_cluster_size"] != MIN_CELL):
         raise ValueError("Unexpected evaluation metadata.")
     if "prior_eligibility_mapping_complete" in report and type(report["prior_eligibility_mapping_complete"]) is not bool:
         raise ValueError("Unexpected prior eligibility metadata.")
     coverage = report["mapping_coverage_by_predeclared_feature"]
-    if set(coverage) != set(ALIASES) or any(type(v) is not bool for v in coverage.values()):
+    if type(coverage) is not dict or set(coverage) != set(ALIASES) or any(type(v) is not bool for v in coverage.values()):
         raise ValueError("Unexpected feature coverage output.")
-    if set(report["results"]) - {str(k) for k in KS}:
+    results = report["results"]
+    if type(results) is not dict or set(results) - {str(k) for k in KS}:
         raise ValueError("Unexpected k output.")
-    metrics = {"silhouette_encoded", "davies_bouldin_encoded", "shuffled_silhouette",
-               "same_labels_pca_silhouette", "prior_eligibility_augmentation_ari"}
-    nested = {"seed_ari": {"pairs", "min_ari", "mean_ari"},
-              "subsample_ari": {"pairs", "min", "mean"}}
+    bounded = {"silhouette_encoded", "shuffled_silhouette",
+               "same_labels_pca_silhouette"}
+    nested = {"seed_ari": ("min_ari", "mean_ari"),
+              "subsample_ari": ("min", "mean")}
+    max_pairs = math.comb(len(SEEDS), 2)
+
     def scalar(value):
-        return type(value) in (float, int) and np.isfinite(value)
-    for result in report["results"].values():
-        if type(result.get("withheld")) is not bool:
+        # Avoid overflow converting arbitrary large integral values into floats.
+        return type(value) in (float, int) and (type(value) is int or math.isfinite(value))
+
+    def score(value):
+        return scalar(value) and -1 <= value <= 1
+
+    def ari(value):
+        # sklearn 1.7 bounds adjusted_rand_score to [-0.5, 1].
+        return scalar(value) and -0.5 <= value <= 1
+
+    def suppressed(value):
+        return type(value) is str and value == "withheld"
+
+    for k, result in results.items():
+        if type(result) is not dict or type(result.get("withheld")) is not bool:
             raise ValueError("Missing suppression flag.")
         if result["withheld"] and set(result) - {"withheld", "reason"}:
             raise ValueError("Withheld model must not emit metrics.")
+        if not result["withheld"] and report["eligible_employed_rows"] < int(k) * MIN_CELL:
+            raise ValueError("Insufficient eligible population for the unwithheld clusters.")
         for key, value in result.items():
             if key == "withheld":
                 continue
-            if key == "reason" and value == "degenerate model or invalid geometry":
+            if (key == "reason" and result["withheld"] and type(value) is str
+                and value == "degenerate model or invalid geometry"):
                 continue
-            if key in metrics and (scalar(value) or value == "withheld"):
+            if key in bounded and (score(value) or suppressed(value)):
                 continue
-            if key in nested and (value == "withheld" or
-                isinstance(value, dict) and set(value) == nested[key] and
-                all(scalar(v) for v in value.values())):
+            if key == "prior_eligibility_augmentation_ari" and (ari(value) or suppressed(value)):
                 continue
+            if key == "davies_bouldin_encoded" and ((scalar(value) and value >= 0) or suppressed(value)):
+                continue
+            if key in nested:
+                if suppressed(value):
+                    continue
+                lo, mean = nested[key]
+                if (type(value) is dict and set(value) == {"pairs", lo, mean}
+                    and type(value["pairs"]) is int and 1 <= value["pairs"] <= max_pairs
+                    and (key != "seed_ari" or value["pairs"] == max_pairs)
+                    and ari(value[lo]) and ari(value[mean]) and value[lo] <= value[mean]):
+                    continue
             raise ValueError("Unsafe metric output.")
+
+
+def write_new_report(destination, output):
+    """Publish complete JSON atomically without replacing any pre-existing path.
+
+    A hard link is created only after the adjacent temporary file is flushed.
+    No overwrite fallback on filesystems that lack hard-link support.
+    """
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                         dir=destination.parent, prefix=".osmi-report-",
+                                         suffix=".tmp", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(output, stream, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        # Unlike os.replace(), link() fails if the destination appeared meanwhile.
+        os.link(temporary, destination)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -247,9 +312,21 @@ def main(argv=None):
         parser.error("Explicit input-specific rights and privacy review required.")
     here = Path(__file__).resolve().parent
     repo = next((p for p in (here, *here.parents) if (p / ".git").exists()), None)
-    if repo is not None and args.out.resolve().is_relative_to(repo):
-        parser.error("Keep real aggregate output outside the Git repository.")
+    # Resolve the parent once; a source archive without .git must also stay clean.
+    if not args.out.parent.is_dir():
+        parser.error("Choose an existing private output directory.")
+    destination = args.out.parent.resolve() / args.out.name
+    if destination.resolve().is_relative_to(here) or (
+        repo is not None and destination.resolve().is_relative_to(repo)
+    ):
+        parser.error("Keep real aggregate output outside the repository and code folder.")
+    # Refuse every existing path (including hard-link aliases and broken symlinks).
+    # This avoids reading the input or downloading anything for an invalid output.
+    if os.path.lexists(destination):
+        parser.error("Choose a new private output filename; existing paths are never overwritten.")
     if args.csv:
+        if not args.csv.is_file():
+            parser.error("Choose an existing private canonical CSV file.")
         if args.csv.resolve().is_relative_to(here) or (
             repo is not None and args.csv.resolve().is_relative_to(repo)
         ):
@@ -261,7 +338,10 @@ def main(argv=None):
     with threadpool_limits(limits=1):
         output = evaluate(data)
     validate_aggregate_output(output)
-    args.out.write_text(json.dumps(output, indent=2), encoding="utf-8")
+    try:
+        write_new_report(destination, output)
+    except OSError:
+        parser.error("Could not create a new aggregate output; no existing destination was replaced.")
     print("Aggregate-only evaluation complete; restricted report written.")
 
 

@@ -17,3 +17,7 @@ aggregate-*.json
 synthetic-evaluation-tests.txt
 README-evaluation.md
 integration-manifest.txt
+
+# Documented aggregate report example and transient publication output.
+osmi-aggregate*.json
+.osmi-report-*.tmp
