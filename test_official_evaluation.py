@@ -198,6 +198,15 @@ class AggregateSafetyTests(unittest.TestCase):
                 download.assert_not_called()
             self.assertFalse(out.parent.exists())
 
+    def test_missing_source_refused_before_modeling(self):
+        with tempfile.TemporaryDirectory() as temp:
+            d = Path(temp)
+            with patch('evaluate_official_csv.evaluate') as modeling:
+                with self.assertRaises(SystemExit):
+                    main(self.authorized(d / 'missing.csv', d / 'report.json'))
+                modeling.assert_not_called()
+            self.assertEqual(list(d.iterdir()), [])
+
     def test_successful_report_is_complete_new_json(self):
         with tempfile.TemporaryDirectory() as temp:
             d = Path(temp)
@@ -210,6 +219,29 @@ class AggregateSafetyTests(unittest.TestCase):
             self.assertEqual(csv.read_bytes(), b'fictional')
             self.assertEqual(set(d.iterdir()), {csv, out})
 
+    def test_rejects_small_or_zero_population_complement(self):
+        for eligible in (97, 100):
+            report = self.fixture()
+            report['eligible_employed_rows'] = eligible
+            with self.subTest(eligible=eligible), self.assertRaisesRegex(ValueError, 'complement'):
+                validate_aggregate_output(report)
+
+    def test_evaluator_aborts_small_complement_before_modeling(self):
+        import pandas as pd
+        from evaluate_official_csv import OSMI_SCHEMA_CANDIDATE, PRIOR, evaluate
+        schema = OSMI_SCHEMA_CANDIDATE
+        n = 100
+        for excluded in (0, 3):
+            with self.subTest(excluded=excluded):
+                frame = pd.DataFrame({schema.employment: ['No']*(n-excluded)+['Yes']*excluded,
+                                      **{col: ['Yes']*n for col in schema.core},
+                                      PRIOR: ['Yes']*n})
+                with (patch('evaluate_official_csv.parse_checked_csv', return_value=frame),
+                      patch('evaluate_official_csv.safe_report') as modeling):
+                    with self.assertRaisesRegex(ValueError, 'complement'):
+                        evaluate(b'fictional input, parser intentionally replaced')
+                    modeling.assert_not_called()
+
     def test_actual_evaluator_generated_synthetic_aggregate_passes_guard(self):
         import numpy as np
         import pandas as pd
@@ -219,19 +251,27 @@ class AggregateSafetyTests(unittest.TestCase):
         schema = OSMI_SCHEMA_CANDIDATE
         rng = np.random.default_rng(42)
         n = 280
-        frame = pd.DataFrame({schema.employment: ['No'] * n,
+        frame = pd.DataFrame({schema.employment: ['No'] * (n-20) + ['Yes'] * 20,
                               **{column: rng.choice(['Yes', 'No'], n) for column in schema.core},
                               PRIOR: rng.choice(['Yes', 'No'], n)})
         with (patch('evaluate_official_csv.parse_checked_csv', return_value=frame),
               threadpool_limits(limits=1)):
             report = evaluate(b'fictional input, parser intentionally replaced')
         validate_aggregate_output(report)
-        self.assertEqual(report['eligible_employed_rows'], n)
+        self.assertEqual(report['eligible_employed_rows'], n-20)
         self.assertTrue(any(not x['withheld'] for x in report['results'].values()))
 
-    def test_rejects_noncanonical_csv_before_parsing(self):
-        with self.assertRaises(ValueError):
-            parse_checked_csv(b"synthetic fixture only")
+    def test_rejects_wrong_size_before_checksum_or_parsing(self):
+        with (patch('evaluate_official_csv.hashlib.sha256', side_effect=AssertionError('unexpected hash')),
+              patch('evaluate_official_csv.csv.reader', side_effect=AssertionError('unexpected parse'))):
+            with self.assertRaisesRegex(ValueError, 'Unexpected canonical CSV byte count'):
+                parse_checked_csv(b"synthetic fixture only")
+
+    def test_rejects_same_size_wrong_checksum_before_parsing(self):
+        fixture = b'x' * 1_104_203  # invented bytes, never official records
+        with patch('evaluate_official_csv.csv.reader', side_effect=AssertionError('unexpected parse')):
+            with self.assertRaisesRegex(ValueError, 'Checksum mismatch'):
+                parse_checked_csv(fixture)
 
     @patch("evaluate_official_csv.download_csv")
     def test_missing_authorization_never_downloads(self, download):

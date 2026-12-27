@@ -143,6 +143,8 @@ def evaluate(data):
     if employment.eq(OTHER).any():
         raise ValueError("Unmapped employment categories; eligibility cannot be verified.")
     eligible = frame.loc[employment.eq("NO")].reset_index(drop=True)
+    if len(eligible) < MIN_CELL or len(frame) - len(eligible) < MIN_CELL:
+        raise ValueError("Population complement requires independent disclosure review.")
     coded = eligible[list(schema.core)].apply(lambda col: col.map(response))
     included = [c for c in schema.core if not coded[c].eq(OTHER).any()]
     coverage = dict(zip(ALIASES, [c in included for c in schema.core]))
@@ -201,6 +203,8 @@ def validate_aggregate_output(report):
             for key in ("source_rows", "eligible_employed_rows"))
         or report["eligible_employed_rows"] > report["source_rows"]):
         raise ValueError("Unsafe population count.")
+    if report["source_rows"] - report["eligible_employed_rows"] < MIN_CELL:
+        raise ValueError("Population complement requires independent disclosure review.")
     versions = report["versions"]
     if type(versions) is not dict or set(versions) != {"numpy", "pandas", "scikit-learn"} or any(
         not isinstance(v, str) or not v.replace(".", "").isdigit() for v in versions.values()
@@ -321,6 +325,8 @@ def main(argv=None):
     if os.path.lexists(destination):
         parser.error("Choose a new private output filename; existing paths are never overwritten.")
     if args.csv:
+        if not args.csv.is_file():
+            parser.error("Choose an existing private canonical CSV file.")
         if args.csv.resolve().is_relative_to(here) or (
             repo is not None and args.csv.resolve().is_relative_to(repo)
         ):

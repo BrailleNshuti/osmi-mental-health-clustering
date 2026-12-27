@@ -87,9 +87,36 @@ class EvaluationTests(unittest.TestCase):
 
     def test_small_observed_cell_withholds_entire_table(self):
         self.assertEqual(safe_crosstab([0]*9+[1]*11, ['YES']*20, min_cell=10), {'withheld': True})
-        retained = safe_crosstab([0]*10+[1]*10, ['YES']*20, min_cell=10)
+        self.assertEqual(safe_crosstab([0]*10+[1]*10, ['YES']*20, min_cell=10), {'withheld': True})
+        retained = safe_crosstab([0]*20+[1]*20, ['YES']*10+['NO']*10+['YES']*10+['NO']*10, min_cell=10)
         self.assertFalse(retained['withheld'])
         self.assertEqual(retained['counts']['0']['YES'], 10)
+
+    def test_zero_and_uniform_dimensions_withheld(self):
+        self.assertEqual(safe_crosstab([0]*30+[1]*30, ['YES']*30+['NO']*30), {'withheld': True})
+        self.assertEqual(safe_crosstab([0]*40, ['YES']*20+['NO']*20), {'withheld': True})
+        self.assertEqual(safe_crosstab([0]*30+[1]*30, ['YES']*60), {'withheld': True})
+
+    def test_missing_values_are_explicit_and_never_silently_dropped(self):
+        self.assertEqual(safe_crosstab([0]*20+[1]*20, [None]*3+['YES']*17+['YES']*20), {'withheld': True})
+        labels = pd.Series([0]*20+[1]*20, index=range(100, 140))
+        values = pd.Series([None]*10+['YES']*10+[None]*10+['YES']*10, index=range(300, 340))
+        retained = safe_crosstab(labels, values)
+        self.assertFalse(retained['withheld'])
+        self.assertEqual(retained['counts']['0'][MISSING], 10)
+        self.assertEqual(sum(sum(row.values()) for row in retained['counts'].values()), 40)
+        self.assertEqual(safe_crosstab([0,1], ['YES']), {'withheld': True})
+
+    def test_small_or_zero_population_complement_withholds_report(self):
+        for excluded in (0, 3):
+            with self.subTest(excluded=excluded):
+                frame = make_synthetic().assign(employment=0)
+                if excluded:
+                    frame.loc[:excluded-1, 'employment'] = 1
+                report = exploratory_report(frame, SYNTHETIC_SCHEMA)
+                self.assertEqual(report, {'scope':'exploratory aggregate only', 'model_withheld': True})
+                self.assertTrue(all(x['withheld'] and set(x) == {'k', 'withheld'}
+                                    for x in compare_k(frame, SYNTHETIC_SCHEMA)))
 
     def test_k_comparison_returns_only_aggregate_results_and_no_winner(self):
         outcomes = compare_k(make_synthetic(), SYNTHETIC_SCHEMA)

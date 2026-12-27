@@ -177,20 +177,40 @@ def subsample_stability(features, k, seeds, fraction=.8):
 
 
 def safe_crosstab(labels, values, min_cell=10):
-    """Conservative whole-table suppression if any observed cell is small.
+    """Suppress the whole table rather than disclose zero/small complements.
 
-    Keeps dimensions and counts out of the report when withheld; do not publish
-    complementary tables on real data without independent disclosure review.
+    This is only a conservative screening rule, not anonymization. Missing
+    values are explicitly counted and no index alignment can drop rows.
     """
-    tab = pd.crosstab(pd.Series(labels, name='cluster'), pd.Series(values).reset_index(drop=True))
-    positive = tab.to_numpy()[tab.to_numpy() > 0]
-    if not len(positive) or min(positive) < min_cell:
+    if type(min_cell) is not int or min_cell < 1:
+        raise ValueError('Minimum cell threshold must be a positive integer.')
+    groups = pd.Series(labels, name='cluster').reset_index(drop=True)
+    observed = pd.Series(values).reset_index(drop=True)
+    if len(groups) != len(observed) or groups.empty or groups.isna().any():
+        return {'withheld': True}
+    # Render nominal categories consistently with the string-valued report keys.
+    observed = observed.astype('string').fillna(MISSING)
+    tab = pd.crosstab(groups.astype('string'), observed)
+    cells = tab.to_numpy()
+    if (tab.shape[0] < 2 or tab.shape[1] < 2 or cells.sum() != len(groups)
+        or (cells < min_cell).any()):
         return {'withheld': True}
     return {'withheld': False, 'counts': {str(row): {str(col): int(tab.loc[row, col]) for col in tab.columns} for row in tab.index}}
 
 
+def population_safe(counts, min_cell):
+    """Both eligible and excluded counts must meet the disclosure threshold."""
+    if type(min_cell) is not int or min_cell < 1:
+        raise ValueError('Minimum cell threshold must be a positive integer.')
+    return counts['employed'] >= min_cell and counts['total'] - counts['employed'] >= min_cell
+
+
 def exploratory_report(frame, schema, *, k=2, seeds=(17,29,41), min_cell=10):
     pop, counts = employed_population(frame, schema)
+    # Withhold the entire report: emitting any diagnostic table could reveal
+    # the eligible count and reconstruct the small excluded complement.
+    if not population_safe(counts, min_cell):
+        return {'scope':'exploratory aggregate only', 'model_withheld': True}
     X = core_features(pop, schema)
     extra = diagnostic_features(pop, schema)
     if len(seeds) < 2 or not (2 <= k < len(X)):
@@ -229,7 +249,9 @@ def exploratory_report(frame, schema, *, k=2, seeds=(17,29,41), min_cell=10):
 
 
 def compare_k(frame, schema, candidates=(2, 3, 4, 5, 6), *, seed=17, min_cell=10):
-    pop, _ = employed_population(frame, schema)
+    pop, counts = employed_population(frame, schema)
+    if not population_safe(counts, min_cell):
+        return [{'k': k, 'withheld': True} for k in candidates]
     X = core_features(pop, schema)
     result = []
     for k in candidates:

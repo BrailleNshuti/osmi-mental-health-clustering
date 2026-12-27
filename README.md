@@ -17,7 +17,11 @@ python analysis.py
 ```
 
 The synthetic entry point runs all configured diagnostic features on fictional
-records. It does not publish or store respondent-level data.
+records. It does not publish or store respondent-level data. A Windows/Linux
+GitHub Actions workflow is configured to run only these synthetic checks and
+the CLI on Python 3.13; hosted CI and Linux execution are not claimed here.
+The listed direct dependencies are pinned; transitive dependencies are not
+fully locked. No real-data performance result is implied.
 
 ## Optional reviewed local real-data evaluation
 
@@ -62,7 +66,12 @@ than guessing; missing, unsure, negative and not applicable stay separate.
 No treatment, free text, demographics, network/device metadata, individual
 predictions, raw labels, embeddings, small-cell counts or model artifacts are
 emitted. Code checks output schema, plausible population counts, metric domains
-and suppression rules; these checks do not prove anonymous or valid results.
+and suppression rules. A small or zero eligible/excluded complement withholds
+the generic report and refuses the official aggregate output rather than
+expose reconstructable counts. Generic crosstabs count missing values explicitly
+and suppress any table with zero/small cells or a uniform dimension. These
+checks do not prove anonymous or valid results: complementary queries and
+external information still require independent disclosure review.
 
 Historical real-data aggregate results are not distributed in this release.
 This is not a reproduction of older full-feature
