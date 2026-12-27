@@ -49,7 +49,9 @@ a **new filename** for each run: no input, prior report, symlink or hard-link
 alias is overwritten. A complete report is flushed to a temporary file before
 no-clobber publication via a hard link. Filesystems without hard-link support
 fail closed; no non-atomic overwrite fallback is used. Use a user-controlled
-private directory, not an adversarially writable directory.
+private directory, not an adversarially writable directory. File ACL/permission behavior depends
+on the platform and filesystem; private-directory control is required
+independently of the exclusive no-clobber check.
 
 ```sh
 python evaluate_official_csv.py --authorized-local-evaluation --csv /private/authorized-osmi.csv --out /private/osmi-aggregate.json
@@ -77,7 +79,9 @@ Historical real-data aggregate results are not distributed in this release.
 This is not a reproduction of older full-feature
 coursework or validation of a latent mental-health construct. A separate
 official codebook for the omitted questions and dependent prior-employer skip
-block could not be established. No clinical/causal claim or individual use.
+block could not be established. Synthetic planted-cluster checks establish engineering
+behavior on invented fixtures, not representativeness or validity of a
+mental-health construct. No clinical/causal claim or individual use.
 
 Coursework provenance: IU International University of Applied Sciences, original
 2016 OSMI survey analysis; the synthetic and reviewed aggregate pipeline is a
